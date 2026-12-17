@@ -1,0 +1,49 @@
+{
+  "campaign": "32^4 Nf=2 Wilson Dynamical Production Ensemble",
+  "physics": {
+    "lattice": [32, 32, 32, 32],
+    "beta": 5.6,
+    "kappa": 0.156,
+    "csw": 0.0,
+    "temporal_boundary": 1,
+    "equilibrium_plaquette_last_half_n4400": 0.5698626,
+    "equilibrium_plaquette_mcse": 7.63e-6,
+    "sesam_reference_plaquette": "0.56985(6)"
+  },
+  "hmc_kernel_frozen": {
+    "integrator": "hasenbusch",
+    "hb_kappa": 0.150,
+    "tau": 1.0,
+    "n_outer_steps": 6,
+    "n_mid_steps": 2,
+    "n_inner_steps": 2,
+    "chrono_dim": 4,
+    "endpoint_tol": 1e-10,
+    "force_tol": 1e-8,
+    "sloppy_prec": "half",
+    "sloppy_recon": 12,
+    "reliable_delta": 0.1,
+    "pipeline": 1,
+    "sloppy_accum": 1
+  },
+  "production_archive": {
+    "chains": ["chain-above-1", "chain-above-2", "chain-below-1", "chain-below-2"],
+    "start_trajectory": 4450,
+    "end_trajectory": 6040,
+    "save_every_trajs": 10,
+    "configs_per_chain": 160,
+    "total_configs": 640,
+    "config_format": "raw FP64 QDP SU(3) (4 dirs x 2 parities x V/2 sites x 3x3 complex128, 603,979,776 bytes = 576 MiB)",
+    "estimated_archive_gb": 386.55,
+    "estimated_total_with_checkpoints_gb": 388.96,
+    "hard_disk_cap_gb": 392.0,
+    "estimated_wall_days": 5.2,
+    "statistical_efficiency_at_dn10": {
+      "ploop_abs_eff_pct": 100,
+      "low_k_fourier_eff_pct": 95,
+      "qcharge_eff_pct": 86,
+      "plaquette_eff_pct": 40,
+      "plaquette_neff_per_day": 49.5
+    }
+  }
+}
