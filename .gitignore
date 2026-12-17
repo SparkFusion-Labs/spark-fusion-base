@@ -8,6 +8,7 @@ bin/
 *.so.*
 *.dylib
 quda_thermalize
+quda_path_a
 measure_ensemble
 
 # CUDA / NVCC intermediates
@@ -23,6 +24,8 @@ measure_ensemble
 *.qdrep
 tunecache/
 **/tunecache/
+tunecache_*/
+**/tunecache_*/
 core
 core.*
 
