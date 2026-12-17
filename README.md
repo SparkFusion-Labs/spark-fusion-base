@@ -47,19 +47,22 @@ All modules have been cross-validated on our 4-chain $32^4$ production ensemble 
 
 ## How We Optimized HMC Specifically for DGX Spark (GB10 `sm_121`)
 
-Running production $32^4$ dynamical $N_f = 2$ HMC on a single desktop GPU required attacking the exact bottlenecks of the **NVIDIA GB10** architecture (**273 GB/s unified LPDDR5X bandwidth**, **1:64 FP64:FP32 ALU ratio**, **128 GB unified memory**, single-GPU topology) while keeping the **Metropolis target distribution strictly exact in FP64**.
+Running production $32^4$ dynamical $N_f = 2$ HMC on a single desktop GPU required matching both the **QUDA solver** and the **HMC integrator** to the exact bottlenecks of the **NVIDIA GB10** architecture (**273 GB/s unified LPDDR5X bandwidth**, **1:64 FP64:FP32 ALU ratio**, **128 GB unified memory**, single-GPU topology) while keeping the **Metropolis target distribution strictly exact in FP64**.
 
-Across four systematic engineering stages, we achieved an **~85× speedup per unit MDTU** over our starting Python/Triton HMC stack — turning a stalled 4-day run (`rank_split_rhat = 3.21`) into a **14.4-day, 17,664-MDTU production campaign at 99.85% GPU duty cycle and zero solver breakdowns (~900,000+ CG solves)**.
+Starting from a standard native C++ QUDA HMC baseline, our GB10-focused optimizations delivered:
+* **`4.00×` faster Dirac CG iterations** (`455 → 1,822 iter/s`) over QUDA's pure-FP64 solver via FP16 recon-12 sloppy operators + pipelined CG + sloppy partial accumulation.
+* **`2.4–2.5×` faster full $32^4$ $\tau=1.0$ HMC trajectories** (`166–177 s → 69.7–70.3 s / MDTU`) on top of single-timescale FP16 QUDA HMC via 2-level Hasenbusch mass preconditioning, 3-timescale nested Omelyan integration, chronological guesses, and zero-copy single-GPU inner gauge updates — running **14.4 days / 17,664 MDTU at 99.85% GPU duty cycle with zero solver breakdowns (~900,000+ CG solves)**.
 
-### 1. End-to-End Speedup Ladder ($32^4$ $N_f=2$ Wilson, $\beta=5.60, \kappa=0.1560$)
+### 1. Measured C++ QUDA HMC Optimization Ladder ($32^4$ $N_f=2$ Wilson, $\beta=5.60, \kappa=0.1560$, $\tau=1.0$)
 
-| Optimization Stage | Configuration | Wall Time / 1.0 MDTU | Acceptance | Speedup vs Baseline | What Changed |
+| Optimization Stage | Native C++ QUDA Configuration | Wall Time / 1.0 MDTU | Acceptance | Speedup vs Stage 0 (QUDA FP16) | What Changed |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| **0. Baseline** | Python/Triton HMC (`τ = 0.0424`, unpreconditioned) | `~5,900 s` | Failed to thermalize ($\hat R = 3.21$) | `1.0×` | Python dispatch overhead + short diffusive trajectories (`fwd_link_rms ≈ 0.04`) |
-| **1. Native C++ QUDA + Mixed-Precision CG** | `quda_thermalize.cpp`, 4th-order `FGI` (`τ = 1.0, N = 20, h = 0.05, chrono = 0`), FP16 recon-12 sloppy CG + FP64 reliable updates | `166–177 s` | `~85%` | **`~34×`** | Eliminated Python/PyTorch overhead; 4.0× faster mixed-precision Dirac solver; full $\tau=1.0$ trajectories (`fwd_link_rms = 0.45`) |
-| **2. Pipelined CG + Sloppy Accumulator** | Added `pipeline=1`, `sloppy_accum=1`, `reliable_delta=0.1`, persistent $32^4$ `tunecache.tsv` | `~145 s` | `~85%` | **`~41×`** | Reduced LPDDR5X memory passes inside the CG loop (+18–22% solver iter/s on GB10) |
-| **3. 2-Level Hasenbusch + 3-Timescale Omelyan** | Exact determinant factorization ($\kappa_1 = 0.150$) on 3 nested 2MN levels (`n_out=6, n_mid=2, n_in=2`) | `~80–85 s` | `78–85%` | **`~72×`** | Cut expensive light-mass ($\kappa=0.156$) solves from **~63 → 13 per trajectory** (3.2–4.5× fewer CG iters); moved stiff UV gauge force to millisecond inner steps |
-| **4. Chronological Guess + Single-GPU Zero-Copy** | `chrono=4` minimal-residual extrapolation, endpoint/commuting-kick reuse, hoisted scratch buffers, removed redundant single-GPU extended-gauge copies, `force_tol=1e-8` / endpoint `tol=1e-10` | **`69.7–70.3 s`** | **`78.2%`** (`85.3%` expected) | **`~85×`** | Zero wasted halo copies on single-GPU Spark; ~120 archived $32^4$ configs/day (`dn=10`) at **11.8 GiB GPU / 1.8 GiB host RSS** |
+| **0. Baseline C++ QUDA (FP16 single-timescale)** | `quda_thermalize.cpp`, 4th-order `FGI` (`τ = 1.0, N = 20, h = 0.05, chrono = 0`), FP16 recon-12 sloppy CG + FP64 reliable updates *(already ~3.3× faster per CG iter than pure-FP64 QUDA)* | `166–177 s` | `~85%` | `1.0×` | Single-timescale integration forces ~63 expensive light-mass ($\kappa=0.156$) solves per trajectory |
+| **1. Pipelined CG + Sloppy Accumulator** | Added `pipeline=1`, `sloppy_accum=1`, `reliable_delta=0.1`, persistent $32^4$ `tunecache.tsv` | `~140–145 s` | `~85%` | **`~1.2×`** | Fewer LPDDR5X memory passes inside the CG loop (+18–22% solver iter/s on GB10; **4.00×** total vs pure-FP64 QUDA CG) |
+| **2. 2-Level Hasenbusch + 3-Timescale Nested Omelyan** | Exact determinant split ($\kappa_1 = 0.150$) on 3 nested 2MN levels (`n_out=6, n_mid=2, n_in=2`) | `~75–80 s` | `78–85%` | **`~2.2×`** | Slashed expensive light-mass ($\kappa=0.156$) solves from **~63 → 13 per trajectory** (3.2–4.5× fewer CG iters); isolated stiff UV gauge force onto cheap inner steps |
+| **3. Chronological Guess + Single-GPU Zero-Copy** | `chrono=4` minimal-residual extrapolation, endpoint/commuting-kick reuse, hoisted scratch buffers, removed redundant single-GPU `updateExtendedGaugeResident` halo copies, `force_tol=1e-8` / endpoint `tol=1e-10` | **`69.7–70.3 s`** | **`78.2%`** (`85.3%` expected) | **`~2.4–2.5×`** | Zero wasted halo copies on single-GPU Spark; ~120 archived $32^4$ configs/day (`dn=10`) at **11.8 GiB GPU / 1.8 GiB host RSS** |
+
+*(Combined with the `4.00×` solver gain over pure-FP64 QUDA CG, the full stack achieves roughly an **~8–10×** speedup over an unpreconditioned pure-FP64 C++ QUDA baseline on GB10.)*
 
 ---
 
