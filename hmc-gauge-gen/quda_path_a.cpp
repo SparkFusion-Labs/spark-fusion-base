@@ -48,6 +48,8 @@
 #include <util_quda.h>
 
 #include "stout_smear.hpp"
+#include "stout_smear_gpu.hpp"
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -279,16 +281,21 @@ public:
 
   SymanzikPaths sym_paths;
 
-  // Thin gauge field (strictly periodic) on host & GPU
-  std::vector<double> U_thin_host;
+  // Thin gauge field (strictly periodic) on GPU + GPU stout/pullback workspace (zero host bounce!)
   std::unique_ptr<quda::GaugeField> d_U_thin;
   std::unique_ptr<quda::GaugeField> d_U_thin_tmp;
+  std::unique_ptr<quda::GaugeField> d_U_thin_saved;
   std::unique_ptr<quda::GaugeField> d_mom_smear;
   std::unique_ptr<quda::GaugeField> d_force_host_mirror;
 
-  // Stout smearing stack: levels[0] = U_thin_host, levels[n_stout] = U_smear_host (periodic)
-  std::vector<std::vector<double>> stout_levels;
-  std::vector<double> U_smear_bc_host; // smeared gauge with optional antiperiodic t-slice sign
+  // GPU MILC-ordered buffers (QUDA_CUDA_FIELD_LOCATION, QUDA_MILC_GAUGE_ORDER) for pure-GPU stout/Symanzik
+  std::vector<std::unique_ptr<quda::GaugeField>> d_stout_milc; // [0]=thin U, [n_stout]=smeared U' (periodic)
+  std::unique_ptr<quda::GaugeField> d_smear_bc_milc;           // smeared U' with optional antiperiodic t-BC
+  std::unique_ptr<quda::GaugeField> d_mom_smear_milc;          // RECONSTRUCT_10 smeared momentum on GPU
+  std::unique_ptr<quda::GaugeField> d_force_thin_milc;         // 18-real thin force on GPU
+  double *d_stout_sigma_a = nullptr;
+  double *d_stout_sigma_b = nullptr;
+  double *d_stout_W = nullptr;
 
   int thin_ver = 0;
   int smeared_ver = -1;
@@ -313,8 +320,16 @@ public:
     }
     saved_phi1.reset();
     saved_phi2.reset();
+    if (d_stout_sigma_a) { cudaFree(d_stout_sigma_a); d_stout_sigma_a = nullptr; }
+    if (d_stout_sigma_b) { cudaFree(d_stout_sigma_b); d_stout_sigma_b = nullptr; }
+    if (d_stout_W)       { cudaFree(d_stout_W);       d_stout_W = nullptr; }
+    d_stout_milc.clear();
+    d_smear_bc_milc.reset();
+    d_mom_smear_milc.reset();
+    d_force_thin_milc.reset();
     d_U_thin.reset();
     d_U_thin_tmp.reset();
+    d_U_thin_saved.reset();
     d_mom_smear.reset();
     d_force_host_mirror.reset();
     if (clover_loaded) freeCloverQuda();
@@ -477,27 +492,24 @@ public:
   }
 
   void init_fields(const std::vector<double> &U_init) {
-    U_thin_host = U_init;
-
-    // 1. Initial stout smear + load smeared gauge & clover into QUDA resident hierarchy
-    stout_smear_stack(U_thin_host, cfg.n_stout, cfg.stout_rho, cfg.X, stout_levels);
-    U_smear_bc_host = stout_levels[cfg.n_stout];
-    apply_t_boundary_phase(U_smear_bc_host, cfg.X, cfg.anti_periodic);
-
-    void *smear_ptrs[4];
-    make_qdp_ptrs(U_smear_bc_host, smear_ptrs);
-    loadGaugeQuda(smear_ptrs, &gp);
+    // 1. Bootstrap QUDA resident gauge & clover hierarchy on GPU
+    std::vector<double> U_boot = U_init;
+    apply_t_boundary_phase(U_boot, cfg.X, cfg.anti_periodic);
+    void *boot_ptrs[4];
+    make_qdp_ptrs(U_boot, boot_ptrs);
+    loadGaugeQuda(boot_ptrs, &gp);
     loadCloverQuda(nullptr, nullptr, &ip_clov);
     clover_loaded = true;
-    quda::hmcRefreshResidentGaugeState(ip_clov);
 
-    // 2. Allocate device thin-gauge field (strictly periodic!), temp buffer, and smeared-momentum scratch
+    // 2. Allocate device thin-gauge field (strictly periodic!), temp/backup buffers, and smeared-momentum scratch
     quda::GaugeFieldParam gParam(*gaugePrecise);
     gParam.t_boundary = QUDA_PERIODIC_T;
     gParam.create = QUDA_ZERO_FIELD_CREATE;
     d_U_thin = std::make_unique<quda::GaugeField>(gParam);
     d_U_thin_tmp = std::make_unique<quda::GaugeField>(gParam);
-    copy_host_to_device_gauge(U_thin_host, *d_U_thin);
+    d_U_thin_saved = std::make_unique<quda::GaugeField>(gParam);
+    copy_host_to_device_gauge(U_init, *d_U_thin);
+    d_U_thin_saved->copy(*d_U_thin);
 
     quda::GaugeFieldParam mParam(gp, nullptr, QUDA_ASQTAD_MOM_LINKS);
     mParam.location = QUDA_CUDA_FIELD_LOCATION;
@@ -516,8 +528,50 @@ public:
     fParam.create = QUDA_ZERO_FIELD_CREATE;
     d_force_host_mirror = std::make_unique<quda::GaugeField>(fParam);
 
+    // 3. Allocate pure-GPU MILC-ordered stout/Symanzik/pullback workspace (zero host bounce during HMC!)
+    quda::GaugeFieldParam milcG(gp, nullptr, QUDA_WILSON_LINKS);
+    milcG.location = QUDA_CUDA_FIELD_LOCATION;
+    milcG.order = QUDA_MILC_GAUGE_ORDER;
+    milcG.reconstruct = QUDA_RECONSTRUCT_NO;
+    milcG.t_boundary = QUDA_PERIODIC_T;
+    milcG.ghostExchange = QUDA_GHOST_EXCHANGE_NO;
+    milcG.create = QUDA_ZERO_FIELD_CREATE;
+    milcG.setPrecision(QUDA_DOUBLE_PRECISION, false);
+    d_stout_milc.clear();
+    for (int k = 0; k <= cfg.n_stout; k++) {
+      d_stout_milc.push_back(std::make_unique<quda::GaugeField>(milcG));
+    }
+
+    quda::GaugeFieldParam milcBC(milcG);
+    milcBC.t_boundary = gaugePrecise->TBoundary();
+    d_smear_bc_milc = std::make_unique<quda::GaugeField>(milcBC);
+
+    quda::GaugeFieldParam milcM(gp, nullptr, QUDA_ASQTAD_MOM_LINKS);
+    milcM.location = QUDA_CUDA_FIELD_LOCATION;
+    milcM.order = QUDA_MILC_GAUGE_ORDER;
+    milcM.reconstruct = QUDA_RECONSTRUCT_10;
+    milcM.anisotropy = 1.0;
+    milcM.ghostExchange = QUDA_GHOST_EXCHANGE_NO;
+    milcM.create = QUDA_ZERO_FIELD_CREATE;
+    milcM.setPrecision(QUDA_DOUBLE_PRECISION, false);
+    d_mom_smear_milc = std::make_unique<quda::GaugeField>(milcM);
+
+    quda::GaugeFieldParam milcF(milcG);
+    milcF.link_type = QUDA_GENERAL_LINKS;
+    milcF.t_boundary = gaugePrecise->TBoundary();
+    d_force_thin_milc = std::make_unique<quda::GaugeField>(milcF);
+
+    if (cfg.n_stout > 0) {
+      size_t bytes = 4 * V * 18 * sizeof(double);
+      cudaMalloc(&d_stout_sigma_a, bytes);
+      cudaMalloc(&d_stout_sigma_b, bytes);
+      cudaMalloc(&d_stout_W, bytes);
+    }
+
+    // 4. Perform initial GPU stout smear + load into gaugePrecise & cloverPrecise
     thin_ver = 1;
-    smeared_ver = 1;
+    smeared_ver = 0;
+    sync_smeared_and_clover();
   }
 
   void setup_multigrid() {
@@ -594,20 +648,26 @@ public:
            cfg.mg_levels, cfg.mg_block, cfg.mg_nvec, now_sec() - t0);
   }
 
-  /* Synchronize smeared gauge + resident Clover (+ thin MG update) from current d_U_thin */
+  /* Synchronize smeared gauge + resident Clover (+ thin MG update) from current d_U_thin — 100% ON GPU! */
   void sync_smeared_and_clover(bool full_mg_refresh = false) {
     if (smeared_ver == thin_ver) return;
 
     double t0 = now_sec();
-    copy_device_to_host_gauge(*d_U_thin, U_thin_host);
-    stout_smear_stack(U_thin_host, cfg.n_stout, cfg.stout_rho, cfg.X, stout_levels);
-    U_smear_bc_host = stout_levels[cfg.n_stout];
-    apply_t_boundary_phase(U_smear_bc_host, cfg.X, cfg.anti_periodic);
+    d_stout_milc[0]->copy(*d_U_thin);
+    for (int k = 0; k < cfg.n_stout; k++) {
+      path_a_gpu::stout_smear_step(d_stout_milc[k]->data<const double *>(),
+                                   d_stout_milc[k + 1]->data<double *>(),
+                                   cfg.X, cfg.stout_rho);
+    }
+    path_a_gpu::apply_t_boundary_phase(d_stout_milc[cfg.n_stout]->data<const double *>(),
+                                       d_smear_bc_milc->data<double *>(),
+                                       cfg.X, cfg.anti_periodic);
+    cudaDeviceSynchronize();
     stats.t_stout_fwd += now_sec() - t0;
 
     double t1 = now_sec();
-    // In-place copy into gaugePrecise (MANDATORY so MG hierarchy pointers never dangle!)
-    copy_host_to_device_gauge(U_smear_bc_host, *gaugePrecise);
+    // In-place GPU-to-GPU copy into gaugePrecise (MANDATORY so MG hierarchy pointers never dangle!)
+    gaugePrecise->copy(*d_smear_bc_milc);
     quda::hmcRefreshResidentGaugeState(ip_clov);
     stats.t_clover_refresh += now_sec() - t1;
 
@@ -621,10 +681,11 @@ public:
     smeared_ver = thin_ver;
   }
 
-  /* Exact Symanzik gauge action on current d_U_thin */
+  /* Exact Symanzik gauge action on current d_U_thin — 100% ON GPU! */
   double compute_symanzik_action(double *plaq_out = nullptr, double *rect_out = nullptr) {
-    copy_device_to_host_gauge(*d_U_thin, U_thin_host);
-    return symanzik_gauge_action(U_thin_host, cfg.X, cfg.beta, cfg.c0, cfg.c1, plaq_out, rect_out);
+    d_stout_milc[0]->copy(*d_U_thin);
+    return path_a_gpu::symanzik_gauge_action(d_stout_milc[0]->data<const double *>(),
+                                             cfg.X, cfg.beta, cfg.c0, cfg.c1, plaq_out, rect_out);
   }
 
   /* Odd-site Clover log-determinant contribution: S_clov_det = -2 * TrLog(C_oo[U']) */
@@ -652,22 +713,11 @@ public:
     stats.t_gauge += now_sec() - t0;
   }
 
-  /* Negate resident momentum field bit-exactly (for reversibility tests) */
+  /* Negate resident momentum field bit-exactly on GPU (for reversibility tests) */
   void negate_mom_resident() {
-    std::vector<double> m10(4 * V * 10);
-    void *ptrs[4];
-    for (int d = 0; d < 4; d++) ptrs[d] = m10.data() + (size_t)d * V * 10;
-    quda::GaugeFieldParam cpuParam(gp, ptrs, QUDA_ASQTAD_MOM_LINKS);
-    cpuParam.location = QUDA_CPU_FIELD_LOCATION;
-    cpuParam.order = QUDA_QDP_GAUGE_ORDER;
-    cpuParam.reconstruct = QUDA_RECONSTRUCT_10;
-    cpuParam.anisotropy = 1.0;
-    cpuParam.setPrecision(QUDA_DOUBLE_PRECISION, false);
-    quda::GaugeField cpuM(cpuParam);
-    cpuM.copy(momResident);
-    #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < m10.size(); i++) m10[i] = -m10[i];
-    momResident.copy(cpuM);
+    d_mom_smear_milc->copy(momResident);
+    path_a_gpu::negate_mom10(d_mom_smear_milc->data<double *>(), 4 * V);
+    momResident.copy(*d_mom_smear_milc);
   }
 
   /* Apply even-odd preconditioned Dirac operator M or M^dag on smeared gauge */
@@ -889,15 +939,19 @@ public:
       return;
     }
 
-    // 2. Pull back d_mom_smear through N_stout analytic stout layers onto thin links!
+    // 2. Pull back d_mom_smear through N_stout analytic stout layers onto thin links — 100% ON GPU!
     double t1 = now_sec();
-    std::vector<double> F_smear_host, F_thin_host;
-    copy_device_to_host_mom(*d_mom_smear, F_smear_host);
-
-    stout_pullback_mom_force(stout_levels, F_smear_host, F_thin_host, cfg.X, cfg.stout_rho);
-
-    copy_host_to_device_gauge(F_thin_host, *d_force_host_mirror);
+    d_mom_smear_milc->copy(*d_mom_smear);
+    std::vector<const double *> lvl_ptrs(cfg.n_stout + 1);
+    for (int k = 0; k <= cfg.n_stout; k++) lvl_ptrs[k] = d_stout_milc[k]->data<const double *>();
+    path_a_gpu::stout_pullback_mom10(lvl_ptrs.data(), cfg.n_stout,
+                                     d_mom_smear_milc->data<const double *>(),
+                                     d_force_thin_milc->data<double *>(),
+                                     d_stout_sigma_a, d_stout_sigma_b, d_stout_W,
+                                     cfg.X, cfg.stout_rho);
+    d_force_host_mirror->copy(*d_force_thin_milc);
     quda::updateMomentum(momResident, 1.0, *d_force_host_mirror, "stout_pullback");
+    cudaDeviceSynchronize();
     stats.t_stout_bwd += now_sec() - t1;
   }
 
@@ -1196,11 +1250,11 @@ static int run_verify_suite(PathAConfig base_cfg) {
     eng.thin_ver++;
     eng.sync_smeared_and_clover();
 
-    // Compute smeared-link gauge force on U' (periodic!)
+    // Compute smeared-link gauge force on U' (periodic!) — 100% ON GPU!
     quda::GaugeFieldParam gParam(*eng.d_U_thin);
     gParam.create = QUDA_ZERO_FIELD_CREATE;
     quda::GaugeField d_U_sm_per(gParam);
-    eng.copy_host_to_device_gauge(eng.stout_levels[cfg.n_stout], d_U_sm_per);
+    d_U_sm_per.copy(*eng.d_stout_milc[cfg.n_stout]);
 
     eng.d_mom_smear->zero();
     SymanzikPaths wpaths;
@@ -1208,10 +1262,15 @@ static int run_verify_suite(PathAConfig base_cfg) {
     quda::gaugeForce(*eng.d_mom_smear, d_U_sm_per, cfg.beta / 3.0,
                      wpaths.input_v, wpaths.lengths, wpaths.coeffs, wpaths.num_paths, wpaths.max_length);
 
-    std::vector<double> F_sm, F_th;
-    eng.copy_device_to_host_mom(*eng.d_mom_smear, F_sm);
-    stout_pullback_mom_force(eng.stout_levels, F_sm, F_th, cfg.X, cfg.stout_rho);
-    eng.copy_host_to_device_gauge(F_th, *eng.d_force_host_mirror);
+    eng.d_mom_smear_milc->copy(*eng.d_mom_smear);
+    std::vector<const double *> lvl_ptrs(cfg.n_stout + 1);
+    for (int k = 0; k <= cfg.n_stout; k++) lvl_ptrs[k] = eng.d_stout_milc[k]->data<const double *>();
+    path_a_gpu::stout_pullback_mom10(lvl_ptrs.data(), cfg.n_stout,
+                                     eng.d_mom_smear_milc->data<const double *>(),
+                                     eng.d_force_thin_milc->data<double *>(),
+                                     eng.d_stout_sigma_a, eng.d_stout_sigma_b, eng.d_stout_W,
+                                     cfg.X, cfg.stout_rho);
+    eng.d_force_host_mirror->copy(*eng.d_force_thin_milc);
     momResident.zero();
     quda::updateMomentum(momResident, 1.0, *eng.d_force_host_mirror, "stout_test");
 
@@ -1405,8 +1464,8 @@ static int run_mg_benchmark(PathAConfig cfg) {
   PathAEngine eng(cfg);
   eng.init_fields(U0);
   double plaq_thin = 0.0, rect_thin = 0.0, plaq_sm = 0.0, rect_sm = 0.0;
-  symanzik_gauge_action(U0, cfg.X, cfg.beta, cfg.c0, cfg.c1, &plaq_thin, &rect_thin);
-  symanzik_gauge_action(eng.stout_levels[cfg.n_stout], cfg.X, cfg.beta, cfg.c0, cfg.c1, &plaq_sm, &rect_sm);
+  path_a_gpu::symanzik_gauge_action(eng.d_stout_milc[0]->data<const double *>(), cfg.X, cfg.beta, cfg.c0, cfg.c1, &plaq_thin, &rect_thin);
+  path_a_gpu::symanzik_gauge_action(eng.d_stout_milc[cfg.n_stout]->data<const double *>(), cfg.X, cfg.beta, cfg.c0, cfg.c1, &plaq_sm, &rect_sm);
   printf("Thin  gauge: plaq=%.6f rect=%.6f\n", plaq_thin, rect_thin);
   printf("Stout gauge: plaq=%.6f rect=%.6f (n_stout=%d, rho=%.3f)\n", plaq_sm, rect_sm, cfg.n_stout, cfg.stout_rho);
 
@@ -1597,13 +1656,12 @@ int main(int argc, char **argv) {
              st_fwd.t_light_solve, st_fwd.iters_light, st_fwd.solves_light, st_fwd.t_ferm_force);
       rc = pass ? 0 : 1;
     } else {
-      // Run N baseline smoke-test trajectories with Metropolis accept/reject
+      // Run N trajectories with GPU-resident Metropolis accept/reject & SU(3) audit
       std::mt19937_64 acc_rng(cfg.seed + 314159ULL);
       std::uniform_real_distribution<double> u01(0.0, 1.0);
-      std::vector<double> U_cur = U0;
       int n_acc = 0;
       double p0 = 0.0, r0 = 0.0;
-      symanzik_gauge_action(U_cur, cfg.X, cfg.beta, cfg.c0, cfg.c1, &p0, &r0);
+      eng.compute_symanzik_action(&p0, &r0);
       printf("PATH_A_RUN_START dims=%dx%dx%dx%d beta=%.3f kappa=%.5f csw=%.2f n_stout=%d rho=%.3f hb_mu=%.3f "
              "tau=%.2f steps=%d/%d/%d use_mg=%d plaq=%.6f rect=%.6f\n",
              cfg.X[0], cfg.X[1], cfg.X[2], cfg.X[3], cfg.beta, cfg.kappa, cfg.c_sw,
@@ -1620,28 +1678,16 @@ int main(int argc, char **argv) {
         bool accepted = std::isfinite(dH) && (dH <= 0.0 || u01(acc_rng) < std::exp(-dH));
         if (accepted) {
           n_acc++;
-          eng.copy_device_to_host_gauge(*eng.d_U_thin, U_cur);
+          eng.d_U_thin_saved->copy(*eng.d_U_thin);
         } else {
-          eng.copy_host_to_device_gauge(U_cur, *eng.d_U_thin);
+          eng.d_U_thin->copy(*eng.d_U_thin_saved);
           eng.thin_ver++;
           eng.sync_smeared_and_clover();
         }
         double plaq = 0.0, rect = 0.0;
-        symanzik_gauge_action(U_cur, cfg.X, cfg.beta, cfg.c0, cfg.c1, &plaq, &rect);
-        // Check SU(3) unitarity & det error on thin links
+        eng.compute_symanzik_action(&plaq, &rect);
         double max_u = 0.0, max_d = 0.0;
-        #pragma omp parallel for reduction(max: max_u, max_d) schedule(static)
-        for (size_t idx = 0; idx < 4 * eng.V; idx++) {
-          Mat3 u = m3_load(U_cur.data() + 18 * idx);
-          Mat3 udu = m3_dag_mul(u, u);
-          for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 3; c++) {
-              double e = std::abs(udu.e[r][c] - (r == c ? 1.0 : 0.0));
-              if (e > max_u) max_u = e;
-            }
-          double de = std::abs(m3_det(u) - 1.0);
-          if (de > max_d) max_d = de;
-        }
+        path_a_gpu::check_su3_errors(eng.d_stout_milc[0]->data<const double *>(), 4 * eng.V, &max_u, &max_d);
         const auto &st = eng.stats;
         printf("[pathA] traj=%3d acc=%d (%5.1f%%) dH=%+8.4f plaq=%.6f rect=%.6f u_err=%.1e det_err=%.1e t=%6.2fs | "
                "gauge=%.2f stout=%.2f+%.2f clov=%.2f mg=%.2f heavy=%.2f(%lld) light=%.2f(%lld) force=%.2f\n",

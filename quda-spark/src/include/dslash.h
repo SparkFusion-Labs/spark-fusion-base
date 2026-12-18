@@ -86,6 +86,7 @@ namespace quda
           strcat(aux_base, ",prefetch=tensor");
       }
       if constexpr (sizeof(typename Arg::Float) < sizeof(double)) {
+#if defined(QUDA_WILSON_MMA_DIRS) && (QUDA_WILSON_MMA_DIRS > 0)
 #if defined(QUDA_WILSON_MMA_SMEM) && (QUDA_WILSON_MMA_SMEM == 1)
         strcat(aux_base, ",tc_smem_d");
         i32toa(tile_str, QUDA_WILSON_MMA_DIRS);
@@ -95,6 +96,7 @@ namespace quda
         strcat(aux_base, tile_str);
 #else
         strcat(aux_base, ",tc_mma");
+#endif
 #endif
       }
     }

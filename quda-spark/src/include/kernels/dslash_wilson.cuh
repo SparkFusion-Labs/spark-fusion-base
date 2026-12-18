@@ -10,15 +10,15 @@
 #include <cuda_fp16.h>
 
 #ifndef QUDA_WILSON_MMA_MODE
-#define QUDA_WILSON_MMA_MODE 1
+#define QUDA_WILSON_MMA_MODE 0
 #endif
 
 #ifndef QUDA_WILSON_MMA_SMEM
-#define QUDA_WILSON_MMA_SMEM 1
+#define QUDA_WILSON_MMA_SMEM 0
 #endif
 
 #ifndef QUDA_WILSON_MMA_DIRS
-#define QUDA_WILSON_MMA_DIRS 2
+#define QUDA_WILSON_MMA_DIRS 0
 #endif
 
 #ifndef QUDA_WILSON_MAX_REGS
